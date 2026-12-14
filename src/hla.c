@@ -13,6 +13,7 @@
 
 #include "hla.h"
 #include "imgstore.h"
+#include "rawanim.h"
 #include "st7789.h"
 
 #define HLA_RD_BUF 4096u  /* 从 Flash 一次读多少（SPIFFS 每次调用的固定开销很大，
@@ -25,8 +26,10 @@
 /* ---------------- 带缓冲的读取器 ---------------- */
 
 typedef struct {
-    int fd;
-    uint8_t buf[HLA_RD_BUF];
+    int fd;              /* >=0：SPIFFS 文件；<0：裸动画区直读 */
+    uint32_t raw_addr;   /* 裸区：下一个要读的物理地址 */
+    uint32_t raw_left;   /* 裸区：还剩多少字节 */
+    uint8_t buf[HLA_RD_BUF + 4]; /* +4 是给"向上取整到 4 字节"留的余量 */
     int len;
     int pos;
     uint32_t consumed; /* 逻辑上已经消耗的字节数（用于 RLE 段长度校验） */
@@ -41,8 +44,29 @@ static uint32_t s_read_calls;
 static int rd_fill(rdr_t *r)
 {
     uint32_t t0 = system_get_time();
-    int got = imgstore_read(r->fd, r->buf, HLA_RD_BUF);
+    int got;
 
+    if (r->fd < 0) {
+        /* 裸动画区：一次 4KB，spi_flash_read 直接搬，没有索引查找 */
+        uint32_t n = (r->raw_left > HLA_RD_BUF) ? HLA_RD_BUF : r->raw_left;
+
+        if (n == 0) {
+            return -1;
+        }
+        if (spi_flash_read(r->raw_addr, (uint32_t *)r->buf, (n + 3u) & ~3u) != 0) {
+            return -1;
+        }
+        s_read_us += system_get_time() - t0;
+        s_read_bytes += n;
+        s_read_calls++;
+        r->raw_addr += n;
+        r->raw_left -= n;
+        r->len = (int)n;
+        r->pos = 0;
+        return 0;
+    }
+
+    got = imgstore_read(r->fd, r->buf, HLA_RD_BUF);
     s_read_us += system_get_time() - t0;
     if (got > 0) {
         s_read_bytes += (uint32_t)got;
@@ -54,6 +78,31 @@ static int rd_fill(rdr_t *r)
     r->len = got;
     r->pos = 0;
     return 0;
+}
+
+/* 打开一个动画：优先裸区（大动画都在那儿），没有再退回 SPIFFS */
+static int rdr_open(rdr_t *r, const char *name)
+{
+    uint32_t addr = 0;
+    uint32_t len = 0;
+
+    memset(r, 0, sizeof(*r));
+    r->fd = -1;
+    if (rawanim_find(name, &addr, &len, NULL, NULL) == 0) {
+        r->raw_addr = addr;
+        r->raw_left = len;
+        return 0;
+    }
+    r->fd = imgstore_open_read(name);
+    return (r->fd < 0) ? -1 : 0;
+}
+
+static void rdr_close(rdr_t *r)
+{
+    if (r->fd >= 0) {
+        imgstore_close(r->fd);
+        r->fd = -1;
+    }
 }
 
 static int rd_u8(rdr_t *r)
@@ -353,16 +402,7 @@ int hla_read_info(const char *name, hla_info_t *out)
     int rc;
     uint32_t size = 0;
 
-    rd.fd = -1;
-    rd.len = 0;
-    rd.pos = 0;
-    rd.consumed = 0;
-
-    if (imgstore_size(name, &size) != 0) {
-        return -1;
-    }
-    rd.fd = imgstore_open_read(name);
-    if (rd.fd < 0) {
+    if (rdr_open(&rd, name) != 0) {
         return -1;
     }
     memset(rd.buf, 0, sizeof(rd.buf));
@@ -370,10 +410,16 @@ int hla_read_info(const char *name, hla_info_t *out)
     if (rc == 0) {
         int mode = rd_u8(&rd);
 
+        /* 裸区的话 imgstore_size 查不到，长度直接从头里算：16 + body */
+        if (rd.fd < 0) {
+            size = (uint32_t)rd.raw_left + 16u;
+        } else if (imgstore_size(name, &size) != 0) {
+            size = 0;
+        }
         out->bytes = size;
         out->first_mode = (mode < 0) ? 0xFF : (uint8_t)mode;
     }
-    imgstore_close(rd.fd);
+    rdr_close(&rd);
     return rc;
 }
 
@@ -446,20 +492,17 @@ int hla_play_file(const char *name, uint32_t loops, volatile int *stop)
     int first_pass = 1;
     int have_patch = 0;
     uint32_t frame1_off = 0;
+    uint32_t raw_len = 0;
 
-    rd.fd = -1;
-    rd.fd = imgstore_open_read(name);
-    if (rd.fd < 0) {
+    if (rdr_open(&rd, name) != 0) {
         printf("[hla] open %s fail\r\n", name);
         return -1;
     }
-    rd.len = 0;
-    rd.pos = 0;
-    rd.consumed = 0;
+    raw_len = rd.raw_left;   /* 裸区：记下总长度，闭环跳回时要用 */
 
     if (read_header(&rd, &info) != 0) {
         printf("[hla] %s: bad header\r\n", name);
-        imgstore_close(rd.fd);
+        rdr_close(&rd);
         return -2;
     }
     slot_us = 1000000u / info.fps;
@@ -515,7 +558,11 @@ int hla_play_file(const char *name, uint32_t loops, volatile int *stop)
         }
         if (have_patch) {
             /* 屏上现在已经是第 0 帧，直接跳回第 1 帧接着放，不用重画整帧 */
-            if (imgstore_seek(rd.fd, frame1_off) != 0) {
+            if (rd.fd < 0) {
+                /* 裸区：把读指针拨回第 1 帧的偏移，纯算术，拷贝都不需要 */
+                rd.raw_addr = RAW_DATA + frame1_off;
+                rd.raw_left = raw_len - frame1_off;
+            } else if (imgstore_seek(rd.fd, frame1_off) != 0) {
                 printf("[hla] seek %u fail\r\n", (unsigned)frame1_off);
                 rc = -1;
                 goto out;
@@ -525,15 +572,11 @@ int hla_play_file(const char *name, uint32_t loops, volatile int *stop)
             rd.consumed = frame1_off;
         } else {
             /* 没有补丁：老老实实重开文件、重画第 0 帧 */
-            imgstore_close(rd.fd);
-            rd.fd = imgstore_open_read(name);
-            if (rd.fd < 0) {
+            rdr_close(&rd);
+            if (rdr_open(&rd, name) != 0) {
                 rc = -1;
                 goto out;
             }
-            rd.len = 0;
-            rd.pos = 0;
-            rd.consumed = 0;
             if (read_header(&rd, NULL) != 0) {
                 rc = -2;
                 goto out;

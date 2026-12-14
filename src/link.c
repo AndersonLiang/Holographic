@@ -21,6 +21,7 @@
 #include "link.h"
 #include "hla.h"
 #include "imgstore.h"
+#include "rawanim.h"
 #include "st7789.h"
 
 #define LINK_MS(ms) ((portTickType)(((uint32_t)(ms) * configTICK_RATE_HZ) / 1000u))
@@ -211,10 +212,20 @@ static int sink_display(const void *buf, uint32_t len)
 }
 
 static int s_save_fd;
+static uint32_t s_raw_off;   /* 裸区：已写入的偏移，顺序累加 */
 
 static int sink_store(const void *buf, uint32_t len)
 {
     return (imgstore_write(s_save_fd, buf, len) < 0) ? -1 : 0;
+}
+
+static int sink_raw(const void *buf, uint32_t len)
+{
+    if (rawanim_write(s_raw_off, buf, len) != 0) {
+        return -1;
+    }
+    s_raw_off += len;
+    return 0;
 }
 
 /* ---------------- 实时推流：边收边画 ----------------
@@ -590,7 +601,13 @@ static void handle(const uint8_t *h)
             reply(cmd, ST_ERR_NAME, 0);
             break;
         }
-        reply(cmd, (imgstore_remove(name) == 0) ? ST_OK : ST_ERR_FILE, 0);
+        if (imgstore_remove(name) == 0) {
+            reply(cmd, ST_OK, 0);
+            break;
+        }
+        /* SPIFFS 里没有，再试裸区（同名就是删掉那个动画） */
+        reply(cmd, (rawanim_find(name, NULL, NULL, NULL, NULL) == 0 &&
+                    rawanim_clear() == 0) ? ST_OK : ST_ERR_FILE, 0);
         break;
 
     case CMD_FORMAT:
@@ -610,28 +627,36 @@ static void handle(const uint8_t *h)
             reply(cmd, ST_ERR_NAME, 0);
             break;
         }
-        if (arg < 32u) {
+        if (arg < 32u || arg > RAW_CAP) {
             reply(cmd, ST_ERR_ARG, 0);
             break;
         }
-        if (imgstore_free() < arg) {
-            reply(cmd, ST_ERR_FS, imgstore_free());
-            break;
-        }
-        s_save_fd = imgstore_open_write(name);
-        if (s_save_fd < 0) {
+        /* 动画一律写裸区：读的时候没有索引查找，30KB 一帧几十毫秒就读完，
+         * 不再被 SPIFFS 的 250ms 拖出那道撕裂线。 */
+        if (rawanim_begin(name, arg) != 0) {
             reply(cmd, ST_ERR_FS, 0);
             break;
         }
+        s_raw_off = 0;
         reply(cmd, ST_OK, arg);
         {
-            int rc = rx_stream(arg, sink_store);
+            int rc = rx_stream(arg, sink_raw);
 
-            imgstore_close(s_save_fd);
             if (rc != 0) {
-                imgstore_remove(name);
+                rawanim_clear();
+                printf("[link] anim write failed\r\n");
             } else {
-                printf("[link] anim saved %s (%u bytes)\r\n", name, (unsigned)arg);
+                /* 帧数/帧率就在文件头的第 8~11 字节（HLA1 头 16 字节） */
+                uint8_t hdr[16];
+                uint16_t frames = 0;
+                uint8_t fps = 0;
+
+                if (spi_flash_read(RAW_DATA, (uint32_t *)hdr, 16u) == 0 &&
+                    memcmp(hdr, "HLA1", 4) == 0) {
+                    frames = (uint16_t)(hdr[8] | ((uint16_t)hdr[9] << 8));
+                    fps = hdr[10];
+                }
+                rawanim_finish(frames, fps);
             }
         }
         break;
@@ -710,6 +735,7 @@ static void link_task(void *arg)
     if (imgstore_init() != 0) {
         printf("[fs] NOT mounted, SAVE/PLAY/LIST 不可用（先跑一次 format）\r\n");
     }
+    rawanim_init();
 
     for (;;) {
         uint16_t c;

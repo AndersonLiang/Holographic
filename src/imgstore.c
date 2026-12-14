@@ -28,7 +28,9 @@
  * 串口只剩反复的 "rst cause:2 / rf_cal[0] !=0x05,is 0xFF"，看起来就像"死机"。
  * 所以文件系统只能到 0x3FB000 为止，尾巴上 5 个扇区留给 SDK。
  */
-#define FS_SIZE (0x37B000u) /* 0x80000 ~ 0x3FB000，约 3.48MB */
+/* 只留前面 1.5MB：后面 0x200000 起划给裸动画区（见 rawanim.h）。
+ * 动画走裸区直读，SPIFFS 只负责单图（一张 115KB，1.5MB 够放十几张）。 */
+#define FS_SIZE (0x180000u) /* 0x80000 ~ 0x200000，1.5MB */
 
 /* 编译期护栏：以后谁改大 FS_SIZE 而越过 0x3FC000，直接编译报错，
  * 免得又变成"上电没日志、只有 0x00"的诡异故障。 */
@@ -46,9 +48,9 @@
                          * 但一旦 format 重建就会把芯片带复位，只能退回 128。
                          * 想真正提速只能绕开 SPIFFS 直接读 Flash 映射区。 */
 #define FS_FD_BUF 128u  /* 4 个文件描述符 */
-/* 页小、索引就翻得勤，只能靠多缓几页压着。24 页（3.8KB）是实测极限：
- * 再大就把堆挤到创建不出播放任务。 */
-#define FS_CACHE ((FS_LPAGE + 32u) * 24u)
+/* 动画已经搬去裸区（rawanim.c），SPIFFS 只剩单图，用不着大缓存了。
+ * 16 页（2.5KB）够单图顺序读写，省下来的 1.3KB 让给播放的读缓冲。 */
+#define FS_CACHE ((FS_LPAGE + 32u) * 16u)
 
 static spiffs s_fs;
 static u8_t s_work[2 * FS_LPAGE];
