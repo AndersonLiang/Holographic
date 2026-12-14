@@ -15,8 +15,10 @@
 #include "imgstore.h"
 #include "st7789.h"
 
-#define HLA_RD_BUF 2048u  /* 从 Flash 一次读多少（SPIFFS 每次调用的固定开销很大，
-                            * 512 字节时实测只有 134KB/s；一次多要点能摊薄这个开销） */
+#define HLA_RD_BUF 4096u  /* 从 Flash 一次读多少（SPIFFS 每次调用的固定开销很大，
+                            * 512 字节时实测只有 134KB/s；一次多要点能摊薄这个开销）。
+                            * 2048 → 4096：一帧 17K 只要 5 次调用，
+                            * "读一段停下来等下一段"的空隙少了，写屏就能连起来。 */
 #define HLA_OUT_BUF 512u  /* 攒多少像素再推 SPI */
 #define HLA_MS(ms) ((portTickType)(((uint32_t)(ms) * configTICK_RATE_HZ) / 1000u))
 
@@ -384,6 +386,8 @@ static int show_step(rdr_t *r, const hla_info_t *info, uint32_t slot_us,
 {
     uint32_t t0;
     uint32_t used;
+    uint32_t rd0 = s_read_us;
+    uint32_t calls0 = s_read_calls;
     int mode = -1;
     uint32_t bytes = 0;
 
@@ -400,11 +404,15 @@ static int show_step(rdr_t *r, const hla_info_t *info, uint32_t slot_us,
     if (used > *p_max) {
         *p_max = used;
     }
-    /* 比一帧的节拍还慢的帧会肉眼可见地卡一下，把它的模式和数据量打出来好定位 */
+    /* 比一帧的节拍还慢的帧会肉眼可见地卡一下，把它的模式和数据量打出来好定位。
+     * 一并打出这一帧里"读 Flash"占了多少——卡顿到底是读盘慢还是写屏慢，
+     * 看这两个数的比例就知道，不用猜。 */
     if (used > slot_us) {
-        printf("[hla] slow step: %u us, mode=%d, %u bytes, ops=%u, wins=%u\r\n",
+        uint32_t rd = s_read_us - rd0;
+
+        printf("[hla] slow step: %u us, mode=%d, %u bytes, ops=%u, wins=%u, read=%u us/%u calls\r\n",
                (unsigned)used, mode, (unsigned)bytes, (unsigned)g_ops,
-               (unsigned)g_tft_windows);
+               (unsigned)g_tft_windows, (unsigned)rd, (unsigned)(s_read_calls - calls0));
     }
     if (used < slot_us) {
         uint32_t wait = slot_us - used;

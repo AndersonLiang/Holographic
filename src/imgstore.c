@@ -41,11 +41,14 @@
 
 #define FS_SECTOR 4096u /* Flash 物理擦除单位 */
 #define FS_LBLOCK 4096u /* 逻辑块 = 物理扇区（跟 SDK 自带 spiffs_test 一致） */
-#define FS_LPAGE 128u   /* 逻辑页 */
+#define FS_LPAGE 128u   /* 逻辑页。试过改成 512 想少翻索引页，结果这个 SDK 里的
+                         * SPIFFS 并不买运行期 log_page_size 的账：改完还能挂上，
+                         * 但一旦 format 重建就会把芯片带复位，只能退回 128。
+                         * 想真正提速只能绕开 SPIFFS 直接读 Flash 映射区。 */
 #define FS_FD_BUF 128u  /* 4 个文件描述符 */
-/* 8 页（1.2KB）的缓存对顺序读大文件太浅：索引页一被挤掉就要重新读 Flash。
- * 16 页（2.5KB）是实测的平衡点：再多就会把启动后的堆挤到建不出播放任务。 */
-#define FS_CACHE ((FS_LPAGE + 32u) * 16u)
+/* 页小、索引就翻得勤，只能靠多缓几页压着。24 页（3.8KB）是实测极限：
+ * 再大就把堆挤到创建不出播放任务。 */
+#define FS_CACHE ((FS_LPAGE + 32u) * 24u)
 
 static spiffs s_fs;
 static u8_t s_work[2 * FS_LPAGE];
@@ -154,9 +157,21 @@ int imgstore_init(void)
 
     r = SPIFFS_mount(&s_fs, &c, s_work, s_fds, sizeof(s_fds), s_cache, sizeof(s_cache), 0);
     if (r != SPIFFS_OK) {
-        s_last_err = (int)r;
-        printf("[fs] mount failed: %d\r\n", (int)r);
-        return -1;
+        /* 空白 Flash（或上次擦到一半）挂不上是正常的，直接建一个空的。
+         * 有了这段，烧完固件第一次上电就能用，不用再单独发一次 FORMAT。 */
+        printf("[fs] mount failed: %d, formatting ...\r\n", (int)r);
+        r = SPIFFS_format(&s_fs);
+        if (r != SPIFFS_OK) {
+            s_last_err = (int)r;
+            printf("[fs] format failed: %d\r\n", (int)r);
+            return -1;
+        }
+        r = SPIFFS_mount(&s_fs, &c, s_work, s_fds, sizeof(s_fds), s_cache, sizeof(s_cache), 0);
+        if (r != SPIFFS_OK) {
+            s_last_err = (int)r;
+            printf("[fs] remount failed: %d\r\n", (int)r);
+            return -1;
+        }
     }
     s_mounted = 1;
     printf("[fs] mounted, total=%u free=%u\r\n",

@@ -753,5 +753,8 @@ void link_start(void)
     UART_intr_handler_register((void *)link_uart_isr, NULL);
     ETS_UART_INTR_ENABLE();
 
-    xTaskCreate(link_task, (const signed char *)"link", 4096, NULL, 4, NULL);
+    /* 栈从 4096 words 收到 2560（16KB → 10KB）：这个任务的接收缓冲 s_chunk
+     * 是 static 的，栈上只有几百字节的局部量和 printf 的格式化缓冲。
+     * 省下来的 6KB 让给 SPIFFS 的页和缓存，换读 Flash 的速度。 */
+    xTaskCreate(link_task, (const signed char *)"link", 2560, NULL, 4, NULL);
 }

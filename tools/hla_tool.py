@@ -168,6 +168,18 @@ def changed_bbox(prev, cur):
     return (x0, y0, x1, y1)
 
 
+# 差分矩形统一外扩的像素数（1 = 四周各补一圈）。
+# 为什么要扩：每个矩形/条带都是单独开窗（CASET/RASET + RAMWR）写进去的，
+# 相邻两次开窗只要差一个像素，边上就会残留上一帧的颜色——人物贴黑底的边缘
+# 上就是一条细线。多编码一圈像素（每帧多 1~2KB），保证边界一定被重写。
+PAD = 1
+
+
+def _pad_rect(b):
+    x0, y0, x1, y1 = b
+    return (max(0, x0 - PAD), max(0, y0 - PAD), min(W - 1, x1 + PAD), min(H - 1, y1 + PAD))
+
+
 def changed_bands(prev, cur):
     """把有变化的行合并成若干条带，每条带取自己的 x 范围"""
     bands = []
@@ -204,12 +216,14 @@ def rects_body(prev, cur):
         s = rle(cur, 0, 0, 0, 0)   # 一点没变：塞一个 1x1 像素
         return b"\x02\x01" + struct.pack("<HHHH", 0, 0, 0, 0) + struct.pack("<I", len(s)) + s
     cands = []
+    bb = _pad_rect(bb)
     s2 = rle(cur, *bb)
     cands.append(b"\x02\x01" + struct.pack("<HHHH", *bb) + struct.pack("<I", len(s2)) + s2)
     bands = changed_bands(prev, cur)
     if bands and len(bands) <= 8:
         payload = bytearray(b"\x02" + bytes([len(bands)]))
         for b in bands:
+            b = _pad_rect(b)
             s3 = rle(cur, *b)
             payload += struct.pack("<HHHH", *b) + struct.pack("<I", len(s3)) + s3
         cands.append(bytes(payload))
