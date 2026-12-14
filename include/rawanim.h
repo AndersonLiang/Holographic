@@ -15,11 +15,27 @@
 
 #include <stdint.h>
 
-/* 布局：0x200000 起 2MB。前面 1.5MB 仍是 SPIFFS（放单图）。 */
-#define RAW_ADDR 0x200000u
-#define RAW_SIZE 0x1FB000u /* 停到 0x3FB000，后面留给 RF 初始化数据 */
-#define RAW_DATA (RAW_ADDR + 0x1000u)
-#define RAW_CAP  (RAW_SIZE - 0x1000u)
+/* 布局：两段裸区，中间跨过一颗坏扇区。
+ *
+ * 0x1FB000 这颗扇区在这块板子上擦不掉也写不进（写完读回全 0x00），把
+ * 65 帧 12fps 的站立动画（2.2MB）整段放进去，播到第 12 帧就解不动。
+ * 所以数据分两段，绕开它：
+ *   段1  0x200000 元信息 + 0x201000~0x3FB000 数据（2.0MB）
+ *   段2  0x100000 起 0x101000~0x1FA000 数据（约 1.0MB），停在坏扇区前面
+ * 逻辑上仍是一段连续数据，越过分界时物理地址跳一下，读的人不用管。
+ *
+ * 前面 0x80000~0x100000 是 SPIFFS（512KB，放单图）。 */
+#define RAW_ADDR 0x200000u          /* 段1 起点（元信息扇区） */
+#define RAW_DATA 0x201000u          /* 段1 数据起点 */
+#define RAW_CAP1 0x1FA000u          /* 段1 容量：0x201000~0x3FB000 */
+#define RAW_ADDR2 0x100000u         /* 段2 起点 */
+#define RAW_DATA2 0x101000u         /* 段2 数据起点 */
+#define RAW_CAP2 0xF9000u           /* 段2 容量：0x101000~0x1FA000 */
+#define RAW_CAP (RAW_CAP1 + RAW_CAP2)
+
+/* 逻辑偏移 -> 物理地址；从该偏移起还能连续读多少字节（不跨段） */
+uint32_t rawanim_phys(uint32_t off);
+uint32_t rawanim_run(uint32_t off);
 
 int rawanim_init(void);
 

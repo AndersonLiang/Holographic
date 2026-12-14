@@ -20,6 +20,7 @@ import sys
 import time
 
 import serial
+import numpy as np
 from PIL import Image, ImageDraw
 
 MAGIC = b"\xA5\x5A"
@@ -147,25 +148,26 @@ def rle(px, x0, y0, x1, y1):
     return bytes(out)
 
 
-def changed_bbox(prev, cur):
-    x0, y0, x1, y1 = W, H, -1, -1
-    for y in range(H):
-        base = y * W
-        row_changed = False
-        for x in range(W):
-            if prev[base + x] != cur[base + x]:
-                if x < x0:
-                    x0 = x
-                if x > x1:
-                    x1 = x
-                row_changed = True
-        if row_changed:
-            if y < y0:
-                y0 = y
-            y1 = y
-    if x1 < 0:
+def _mask(prev, cur, tol):
+    """两帧之间的差异掩码（numpy int32，565 位段逐通道比较）。
+
+    tol>0 时，每通道相差不超过 tol 的像素不算变化：抠图边缘的亚像素抖动、
+    解码后 565 量化的最后一两级，都会被忽略，差分矩形能小很多。矩形内的
+    像素仍然整块重写为当前帧，所以不会糊。"""
+    if tol <= 0:
+        return prev != cur
+    dr = np.abs(((cur >> 11) & 31) - ((prev >> 11) & 31))
+    dg = np.abs(((cur >> 5) & 63) - ((prev >> 5) & 63))
+    db = np.abs((cur & 31) - (prev & 31))
+    return (dr > tol) | (dg > tol) | (db > tol)
+
+
+def changed_bbox(prev, cur, tol=0):
+    m = _mask(prev, cur, tol)
+    if not m.any():
         return None
-    return (x0, y0, x1, y1)
+    ys, xs = np.where(m)
+    return (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
 
 
 # 差分矩形统一外扩的像素数（1 = 四周各补一圈）。
@@ -174,58 +176,40 @@ def changed_bbox(prev, cur):
 # 上就是一条细线。多编码一圈像素（每帧多 1~2KB），保证边界一定被重写。
 PAD = 1
 
+# 差分容差：每通道允许多少级偏差不重写（0 = 严格逐像素）。
+TOL = 0
+
 
 def _pad_rect(b):
     x0, y0, x1, y1 = b
     return (max(0, x0 - PAD), max(0, y0 - PAD), min(W - 1, x1 + PAD), min(H - 1, y1 + PAD))
 
 
-def changed_bands(prev, cur):
+def changed_bands(prev, cur, tol=0):
     """把有变化的行合并成若干条带，每条带取自己的 x 范围"""
+    m = _mask(prev, cur, tol)
     bands = []
     y = 0
     while y < H:
-        base = y * W
-        if prev[base:base + W] == cur[base:base + W]:
+        if not m[y].any():
             y += 1
             continue
         y2 = y
-        while y2 + 1 < H:
-            nb = (y2 + 1) * W
-            if prev[nb:nb + W] == cur[nb:nb + W]:
-                break
+        while y2 + 1 < H and m[y2 + 1].any():
             y2 += 1
-        # 条带内取所有变化像素的 x 范围
-        x0, x1 = W, -1
-        for yy in range(y, y2 + 1):
-            b = yy * W
-            for x in range(W):
-                if prev[b + x] != cur[b + x]:
-                    if x < x0:
-                        x0 = x
-                    x1 = x
-        bands.append((x0, y, x1, y2))
+        xs = np.where(m[y:y2 + 1].any(axis=0))[0]
+        bands.append((int(xs.min()), y, int(xs.max()), y2))
         y = y2 + 1
     return bands
 
 
-def bbox_in(prev, cur, xa, xb):
+def bbox_in(prev, cur, xa, xb, tol=0):
     """只在 [xa, xb] 这段列里找变化包围盒；没变化返回 None"""
-    x0, y0, x1, y1 = W, H, -1, -1
-    for y in range(H):
-        base = y * W
-        for x in range(xa, xb + 1):
-            if prev[base + x] != cur[base + x]:
-                if x < x0:
-                    x0 = x
-                if x > x1:
-                    x1 = x
-                if y < y0:
-                    y0 = y
-                y1 = y
-    if x1 < 0:
+    m = _mask(prev, cur, tol)[:, xa:xb + 1]
+    if not m.any():
         return None
-    return (x0, y0, x1, y1)
+    ys, xs = np.where(m)
+    return (int(xs.min()) + xa, int(ys.min()), int(xs.max()) + xa, int(ys.max()))
 
 
 def rects_payload(rects, cur):
@@ -237,19 +221,23 @@ def rects_payload(rects, cur):
     return bytes(out)
 
 
-def rects_body(prev, cur):
+def rects_body(prev, cur, cur_px, tol=0):
     """相对上一帧的 RECTS 帧：整幅包围盒 vs 竖直分带，取小的。
+
+    返回 (payload, rects)。rects 用于更新编码器里维护的「屏幕上此刻显示
+    的是什么」，避免容差把误差一轮轮累积下去。
 
     为什么用"竖直分带各自的包围盒"而不是行条带：行条带是按行合并、
     再取该段行里变化像素的 x 范围，一旦这几行只在左边变、那几行只在右边变，
     条带就会把中间漏掉，屏幕上就是"半边在动、半边停住"。
     分带是每一竖条各自求完整包围盒，条内每一个变化像素都一定被覆盖。"""
-    bb = changed_bbox(prev, cur)
+    bb = changed_bbox(prev, cur, tol)
     if not bb:
-        s = rle(cur, 0, 0, 0, 0)   # 一点没变：塞一个 1x1 像素
-        return b"\x02\x01" + struct.pack("<HHHH", 0, 0, 0, 0) + struct.pack("<I", len(s)) + s
+        s = rle(cur_px, 0, 0, 0, 0)   # 一点没变：塞一个 1x1 像素
+        return (b"\x02\x01" + struct.pack("<HHHH", 0, 0, 0, 0)
+                + struct.pack("<I", len(s)) + s, [(0, 0, 0, 0)])
 
-    cands = [rects_payload([_pad_rect(bb)], cur)]
+    cands = [(_pad_rect(bb),)]
     for nseg in (2, 3, 4, 6):
         seg = (W + nseg - 1) // nseg
         rects = []
@@ -258,41 +246,55 @@ def rects_body(prev, cur):
             xb = min(W, (i + 1) * seg) - 1
             if xa > xb:
                 continue
-            sub = bbox_in(prev, cur, xa, xb)
+            sub = bbox_in(prev, cur, xa, xb, tol)
             if sub:
                 rects.append(_pad_rect(sub))
         if 1 < len(rects) <= 8:
-            cands.append(rects_payload(rects, cur))
-    return min(cands, key=len)
+            cands.append(tuple(rects))
+    best = min(cands, key=lambda rs: len(rects_payload(rs, cur_px)))
+    return rects_payload(best, cur_px), list(best)
 
 
-def encode(frames, fps, key_every=0, loop_patch=True):
+def encode(frames, fps, key_every=0, loop_patch=True, tol=None):
     """key_every=0 表示只有第 0 帧是整帧，其余全靠前一帧差分；
     末尾再追加一个从最后一帧回到第 0 帧的“闭环补丁”，让循环播放时
-    不需要重新整帧刷屏（否则每圈都会卡一下）。"""
-    px_frames = []
-    raw_frames = []
+    不需要重新整帧刷屏（否则每圈都会卡一下）。
+
+    tol 是差分容差（每通道级数，None 用全局 TOL）。encode 内部维护一个
+    shown 帧，代表「屏幕上此刻真正显示的像素」，差分都相对它算，这样容差
+    漏掉的像素不会一轮轮漂移。"""
+    tol = TOL if tol is None else tol
+    px_frames, raw_frames = [], []
     for f in frames:
         px, raw = to565(f)
         px_frames.append(px)
         raw_frames.append(raw)
+    px_np = [np.asarray(p, np.int32).reshape(H, W) for p in px_frames]
+    shown = px_np[0].copy()
 
     body = bytearray()
     modes = {0: 0, 1: 0, 2: 0}
     for i, px in enumerate(px_frames):
         if i == 0 or (key_every and i % key_every == 0):
             payload = b"\x00" + struct.pack("<I", FRAME_BYTES) + raw_frames[i]
+            shown = px_np[i].copy()
         else:
-            prev = px_frames[i - 1]
             s = rle(px, 0, 0, W - 1, H - 1)
-            cands = [b"\x01" + struct.pack("<I", len(s)) + s, rects_body(prev, px)]
+            rb, rects = rects_body(shown, px_np[i], px, tol)
+            cands = [b"\x01" + struct.pack("<I", len(s)) + s, rb]
             payload = min(cands, key=len)
+            if payload is rb:
+                for (x0, y0, x1, y1) in rects:
+                    shown[y0:y1 + 1, x0:x1 + 1] = px_np[i][y0:y1 + 1, x0:x1 + 1]
+            else:
+                shown = px_np[i].copy()
         modes[payload[0]] += 1
         body += payload
 
     patch_len = 0
     if loop_patch and len(px_frames) > 1:
-        patch = rects_body(px_frames[-1], px_frames[0])
+        # 闭环补丁：从最后一帧（屏幕上此刻的状态）回到第 0 帧
+        patch, _ = rects_body(shown, px_np[0], px_frames[0], tol)
         patch_len = len(patch)
         body += patch          # 不计入 header 的 frames，播放器按尾巴识别
 
@@ -453,10 +455,12 @@ def main():
     ap.add_argument("--port", default="COM6")
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--no-reset", action="store_true")
+    ap.add_argument("--tol", type=int, default=0,
+                    help="差分容差，每通道允许多少级偏差不重写（0=严格）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("stats", help="只编码看空间占用，不上传")
-    p.add_argument("gif", nargs="?", default="")
+    p.add_argument("src", nargs="?", default="", help="gif 或图片目录，空为内置演示")
     p.add_argument("fps", nargs="?", type=int, default=12)
 
     p = sub.add_parser("upload", help="编码并上传")
@@ -476,11 +480,13 @@ def main():
     args = ap.parse_args()
 
     if args.cmd == "stats":
-        if args.gif:
-            frames, _ = frames_from_gif(args.gif)
-        else:
+        if not args.src:
             frames = demo_frames()
-        data, modes, patch = encode(frames, args.fps)
+        elif os.path.isdir(args.src):
+            frames, _ = frames_from_dir(args.src, args.fps)
+        else:
+            frames, _ = frames_from_gif(args.src)
+        data, modes, patch = encode(frames, args.fps, tol=args.tol)
         per = len(data) / len(frames)
         print(f"帧数 {len(frames)}  每帧平均 {per:.0f} 字节  总 {len(data)} 字节"
               f"（{len(data)/1024:.0f} KB）")
@@ -500,7 +506,7 @@ def main():
                 frames, _ = frames_from_dir(args.src, args.fps)
             else:
                 frames, delays = frames_from_gif(args.src)
-            data, modes, patch = encode(frames, args.fps)
+            data, modes, patch = encode(frames, args.fps, tol=args.tol)
             print(f"编码完成：{len(frames)} 帧，{len(data)} 字节，"
                   f"KEY/RLE/RECTS={modes[0]}/{modes[1]}/{modes[2]}")
             k.anim_upload(data, args.name)

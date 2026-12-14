@@ -71,9 +71,11 @@ def decode_rle(r, px_total, byte_len, put, ox, oy, x1_lim):
 
 def main():
     src = sys.argv[1]
+    fps = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+    tol = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     files = sorted(f for f in os.listdir(src) if f.lower().endswith(".png"))
     frames = [Image.open(os.path.join(src, f)).convert("RGB") for f in files]
-    payload, modes, patch_len = encode(frames, 8)
+    payload, modes, patch_len = encode(frames, fps, tol=tol)
     assert payload[:4] == b"HLA1"
     w, h, nframes, fps, total = struct.unpack_from("<HHHHI", payload, 4)
     print(f"头: {w}x{h} frames={nframes} fps={fps} total={total} 实际长度={len(payload)}")

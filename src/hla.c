@@ -27,7 +27,7 @@
 
 typedef struct {
     int fd;              /* >=0：SPIFFS 文件；<0：裸动画区直读 */
-    uint32_t raw_addr;   /* 裸区：下一个要读的物理地址 */
+    uint32_t raw_off;    /* 裸区：下一个要读的字节在动画里的逻辑偏移 */
     uint32_t raw_left;   /* 裸区：还剩多少字节 */
     uint8_t buf[HLA_RD_BUF + 4]; /* +4 是给"向上取整到 4 字节"留的余量 */
     int len;
@@ -47,19 +47,32 @@ static int rd_fill(rdr_t *r)
     int got;
 
     if (r->fd < 0) {
-        /* 裸动画区：一次 4KB，spi_flash_read 直接搬，没有索引查找 */
+        /* 裸动画区：一次 4KB，spi_flash_read 直接搬，没有索引查找。
+         * 数据逻辑上连续、物理上分两段，越过分界时不能一次读穿。 */
         uint32_t n = (r->raw_left > HLA_RD_BUF) ? HLA_RD_BUF : r->raw_left;
+        uint32_t addr;
+        uint32_t room;
 
         if (n == 0) {
             return -1;
         }
-        if (spi_flash_read(r->raw_addr, (uint32_t *)r->buf, (n + 3u) & ~3u) != 0) {
+        room = rawanim_run(r->raw_off);
+        if (n > room) {
+            n = room;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        addr = rawanim_phys(r->raw_off);
+        if (spi_flash_read(addr, (uint32_t *)r->buf, (n + 3u) & ~3u) != 0) {
+            printf("[hla] raw read fail @%08x n=%u left=%u\r\n",
+                   (unsigned)addr, (unsigned)((n + 3u) & ~3u), (unsigned)r->raw_left);
             return -1;
         }
         s_read_us += system_get_time() - t0;
         s_read_bytes += n;
         s_read_calls++;
-        r->raw_addr += n;
+        r->raw_off += n;
         r->raw_left -= n;
         r->len = (int)n;
         r->pos = 0;
@@ -89,7 +102,7 @@ static int rdr_open(rdr_t *r, const char *name)
     memset(r, 0, sizeof(*r));
     r->fd = -1;
     if (rawanim_find(name, &addr, &len, NULL, NULL) == 0) {
-        r->raw_addr = addr;
+        r->raw_off = 0;
         r->raw_left = len;
         return 0;
     }
@@ -560,7 +573,7 @@ int hla_play_file(const char *name, uint32_t loops, volatile int *stop)
             /* 屏上现在已经是第 0 帧，直接跳回第 1 帧接着放，不用重画整帧 */
             if (rd.fd < 0) {
                 /* 裸区：把读指针拨回第 1 帧的偏移，纯算术，拷贝都不需要 */
-                rd.raw_addr = RAW_DATA + frame1_off;
+                rd.raw_off = frame1_off;
                 rd.raw_left = raw_len - frame1_off;
             } else if (imgstore_seek(rd.fd, frame1_off) != 0) {
                 printf("[hla] seek %u fail\r\n", (unsigned)frame1_off);
