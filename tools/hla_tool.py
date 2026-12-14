@@ -209,24 +209,60 @@ def changed_bands(prev, cur):
     return bands
 
 
+def bbox_in(prev, cur, xa, xb):
+    """只在 [xa, xb] 这段列里找变化包围盒；没变化返回 None"""
+    x0, y0, x1, y1 = W, H, -1, -1
+    for y in range(H):
+        base = y * W
+        for x in range(xa, xb + 1):
+            if prev[base + x] != cur[base + x]:
+                if x < x0:
+                    x0 = x
+                if x > x1:
+                    x1 = x
+                if y < y0:
+                    y0 = y
+                y1 = y
+    if x1 < 0:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def rects_payload(rects, cur):
+    """把若干矩形编码成一条 RECTS 帧"""
+    out = bytearray(b"\x02" + bytes([len(rects)]))
+    for b in rects:
+        s = rle(cur, *b)
+        out += struct.pack("<HHHH", *b) + struct.pack("<I", len(s)) + s
+    return bytes(out)
+
+
 def rects_body(prev, cur):
-    """相对上一帧的 RECTS 帧（包围盒 vs 行条带，取小的）"""
-    bb = changed_bbox(prev, cur=cur)
+    """相对上一帧的 RECTS 帧：整幅包围盒 vs 竖直分带，取小的。
+
+    为什么用"竖直分带各自的包围盒"而不是行条带：行条带是按行合并、
+    再取该段行里变化像素的 x 范围，一旦这几行只在左边变、那几行只在右边变，
+    条带就会把中间漏掉，屏幕上就是"半边在动、半边停住"。
+    分带是每一竖条各自求完整包围盒，条内每一个变化像素都一定被覆盖。"""
+    bb = changed_bbox(prev, cur)
     if not bb:
         s = rle(cur, 0, 0, 0, 0)   # 一点没变：塞一个 1x1 像素
         return b"\x02\x01" + struct.pack("<HHHH", 0, 0, 0, 0) + struct.pack("<I", len(s)) + s
-    cands = []
-    bb = _pad_rect(bb)
-    s2 = rle(cur, *bb)
-    cands.append(b"\x02\x01" + struct.pack("<HHHH", *bb) + struct.pack("<I", len(s2)) + s2)
-    bands = changed_bands(prev, cur)
-    if bands and len(bands) <= 8:
-        payload = bytearray(b"\x02" + bytes([len(bands)]))
-        for b in bands:
-            b = _pad_rect(b)
-            s3 = rle(cur, *b)
-            payload += struct.pack("<HHHH", *b) + struct.pack("<I", len(s3)) + s3
-        cands.append(bytes(payload))
+
+    cands = [rects_payload([_pad_rect(bb)], cur)]
+    for nseg in (2, 3, 4, 6):
+        seg = (W + nseg - 1) // nseg
+        rects = []
+        for i in range(nseg):
+            xa = i * seg
+            xb = min(W, (i + 1) * seg) - 1
+            if xa > xb:
+                continue
+            sub = bbox_in(prev, cur, xa, xb)
+            if sub:
+                rects.append(_pad_rect(sub))
+        if 1 < len(rects) <= 8:
+            cands.append(rects_payload(rects, cur))
     return min(cands, key=len)
 
 

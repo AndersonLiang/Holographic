@@ -66,6 +66,9 @@ def main():
         # 缩放后包围盒的偏移也跟着缩放，保证人物在画布里居中/贴底
         ox = round(-x0 * scale)
         oy = round(-y0 * scale)
+        # 水平/垂直都要居中：只补垂直的话人物会贴在左边缘，
+        # 左半边有画面、右半边全黑，看起来就像"只有一半在动"。
+        ox += (W - round(bw * scale)) // 2
         if a.anchor == "center":
             oy += (H - round(bh * scale)) // 2
         elif a.anchor == "bottom":
