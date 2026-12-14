@@ -1,0 +1,6 @@
+# 二进制资源一律按原样存取，别让 git 做换行转换
+*.hla binary
+*.gif binary
+*.jpg binary
+*.png binary
+*.bin binary
