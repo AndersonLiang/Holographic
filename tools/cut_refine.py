@@ -37,18 +37,23 @@ def refine_mask(rgb, alpha, bgmed):
     out = alpha.copy()
     nk = 0
 
-    # 规则 B：中位色判定为背景、且离轮廓不超过 5 像素 —— 正是 grabCut
-    # 沿人物外缘多吃进去的那一圈，人物内部的红点（肤色、金饰）离边界远，
-    # 会被距离变换保护住。
+    R, Gc, B = [rgb[:, :, i].astype(int) for i in range(3)]
+    y = 0.299 * R + 0.587 * Gc + 0.114 * B
+    # 当帧这个像素本身是不是暖色背景。只靠 bgmed（65 帧中位色）不够：
+    # 呆毛只有几像素宽，中位色被背景盖住，bgmed 会把它整个标成背景，
+    # 于是"轮廓内圈"和"低频"两条规则会把呆毛、发梢整根剃掉。
+    warm_now = (R > B + 12) & (y < 210)
+
+    # 规则 B：中位色判定为背景、当帧颜色也确实是暖色、且离轮廓不超过 5 像素
+    # —— 正是 grabCut 沿人物外缘多吃进去的那一圈，人物内部的红点（肤色、金饰）
+    # 离边界远，会被距离变换保护住。
     solid = (alpha > 127).astype(np.uint8)
     dist_in = cv2.distanceTransform(solid, cv2.DIST_L2, 5)
-    ring = bgmed & (solid > 0) & (dist_in < 5.0)
+    ring = bgmed & warm_now & (solid > 0) & (dist_in < 5.0)
     out[ring] = 0
     nk += int(ring.sum())
 
     # 规则 A：与画面边界连通的暖色块（大块残块）
-    R, Gc, B = [rgb[:, :, i].astype(int) for i in range(3)]
-    y = 0.299 * R + 0.587 * Gc + 0.114 * B
     warm = ((R > B + 16) & (y < 205)).astype(np.uint8) * 255
     bg_like = ((out <= 127) | (warm > 0)).astype(np.uint8)
     _, lab = cv2.connectedComponents(bg_like, connectivity=4)
@@ -113,11 +118,21 @@ def main():
         alpha = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD),
                          255, 0).astype(np.uint8)
         alpha = cv2.morphologyEx(alpha, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        # 只留最大连通域
+        # 只留主体 + 紧贴主体的连通块。早期版本只留面积最大的一个连通域，
+        # 呆毛、发梢这类在 mask 里单独成块（面积二三百像素）的细节会被整根砍掉。
         n, lab, stats, _ = cv2.connectedComponentsWithStats(alpha, connectivity=8)
         if n > 1:
             big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-            alpha = np.where(lab == big, 255, 0).astype(np.uint8)
+            main = (lab == big)
+            near = cv2.dilate(main.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
+            keep = main.copy()
+            for i in range(1, n):
+                if i == big or stats[i, cv2.CC_STAT_AREA] < 40:
+                    continue
+                blob = (lab == i)
+                if (blob & near).any():
+                    keep |= blob
+            alpha = np.where(keep, 255, 0).astype(np.uint8)
         alphas.append(alpha)
 
     # 第二遍：算「每像素是前景的概率」。人物在动但站位固定，真的身体在几乎
@@ -128,7 +143,13 @@ def main():
         rgb = np.array(rgb_im)
         alpha = alphas[i]
         alpha, nkill = refine_mask(rgb, alpha, bgmed)
-        alpha = np.where(freq > 0.25, alpha, 0).astype(np.uint8)
+        R, Gc, B = [rgb[:, :, i].astype(int) for i in range(3)]
+        yb = 0.299 * R + 0.587 * Gc + 0.114 * B
+        warm_now = (R > B + 12) & (yb < 210)
+        # 低频剔除只作用在「当帧确实是暖色背景」的像素上：呆毛、发丝随动作
+        # 在帧间位移，单独看频率一定低于阈值，但它们不是背景色，一刀切会把
+        # 整根呆毛和摆动中的发缘剃掉。
+        alpha = np.where((freq > 0.15) | (~warm_now), alpha, 0).astype(np.uint8)
         # 内部洞补齐
         ff = alpha.copy()
         m = np.zeros((h + 2, w + 2), np.uint8)
