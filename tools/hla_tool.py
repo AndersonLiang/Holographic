@@ -306,6 +306,7 @@ def encode(frames, fps, key_every=0, loop_patch=True, tol=None):
 # ---------------- 串口 ----------------
 
 def crc16(data):
+    data = bytes(data)
     c = 0xFFFF
     for b in data:
         c ^= b << 8
@@ -365,6 +366,7 @@ class Link:
         raise TimeoutError("没有收到应答")
 
     def send_chunk(self, data, retries=10):
+        data = bytes(data)
         for _ in range(retries):
             self.ser.write(data + struct.pack("<H", crc16(data)))
             self.ser.flush()
