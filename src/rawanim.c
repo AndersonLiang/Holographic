@@ -1,9 +1,9 @@
 /**
- * rawanim.c — 裸动画区实现（两个槽，各一段连续扇区）
+ * rawanim.c — 裸动画区实现（三个槽，各一段连续扇区）
  *
  * 每个槽只做一件事：把一段连续数据按扇区写进固定区域，播放时整块直读。
  * 没有目录树、没有分配器——一个槽一个动画，写入即覆盖该槽。
- * 两个槽互不干扰，所以板上能常驻两个动画，"工作中"和"打字中"可以秒切。
+ * 三个槽互不干扰，所以板上能常驻三个动画，"工作中""空闲""打字中"可以秒切。
  */
 #include <stdio.h>
 #include <string.h>
@@ -36,6 +36,7 @@ typedef struct {
 static const slot_t s_slots[RAW_SLOTS] = {
     {RAW_ADDR_S0, RAW_DATA_S0, RAW_CAP_S0},
     {RAW_ADDR_S1, RAW_DATA_S1, RAW_CAP_S1},
+    {RAW_ADDR_S2, RAW_DATA_S2, RAW_CAP_S2},
 };
 
 static raw_meta_t s_meta[RAW_SLOTS] __attribute__((aligned(4)));

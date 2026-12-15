@@ -405,8 +405,8 @@ class Link:
                 continue
         raise TimeoutError("设备没响应")
 
-    def anim_upload(self, payload, name):
-        self.send_header(CMD_ANIM_BEGIN, name=name, arg=len(payload))
+    def anim_upload(self, payload, name, slot=0):
+        self.send_header(CMD_ANIM_BEGIN, name=name, arg=((slot & 0xFF) << 24) | len(payload))
         st, val = self.read_reply(CMD_ANIM_BEGIN)
         if st != ST_OK:
             raise IOError(f"设备拒绝：{ST_NAMES.get(st, st)}")
@@ -469,6 +469,7 @@ def main():
     p.add_argument("src", help="gif 文件、图片目录，或 - 用内置演示动画")
     p.add_argument("name")
     p.add_argument("--fps", type=int, default=12)
+    p.add_argument("--slot", type=int, default=0, help="写到哪个裸区槽（0/1/2）")
 
     p = sub.add_parser("play")
     p.add_argument("name")
@@ -511,7 +512,7 @@ def main():
             data, modes, patch = encode(frames, args.fps, tol=args.tol)
             print(f"编码完成：{len(frames)} 帧，{len(data)} 字节，"
                   f"KEY/RLE/RECTS={modes[0]}/{modes[1]}/{modes[2]}")
-            k.anim_upload(data, args.name)
+            k.anim_upload(data, args.name, slot=args.slot)
             st, txt = k.anim_info(args.name)
             print(f"板上确认：status={st} {txt}")
         elif args.cmd == "play":

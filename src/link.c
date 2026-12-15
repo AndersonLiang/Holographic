@@ -625,7 +625,7 @@ static void handle(const uint8_t *h)
 
     case CMD_ANIM_BEGIN:
         {
-            /* 高 8 位是槽号（0/1），低 24 位是字节数。
+            /* 高 8 位是槽号（0/1/2），低 24 位是字节数。
              * 以前 arg 就是长度，槽号恒为 0，老的上位机仍然能用。 */
             int slot = (int)((arg >> 24) & 0xFFu);
             uint32_t total = arg & 0xFFFFFFu;
