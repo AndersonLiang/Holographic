@@ -27,6 +27,7 @@
 
 typedef struct {
     int fd;              /* >=0：SPIFFS 文件；<0：裸动画区直读 */
+    int raw_slot;        /* 裸区：这个动画在哪个槽（0/1） */
     uint32_t raw_off;    /* 裸区：下一个要读的字节在动画里的逻辑偏移 */
     uint32_t raw_left;   /* 裸区：还剩多少字节 */
     uint8_t buf[HLA_RD_BUF + 4]; /* +4 是给"向上取整到 4 字节"留的余量 */
@@ -56,14 +57,14 @@ static int rd_fill(rdr_t *r)
         if (n == 0) {
             return -1;
         }
-        room = rawanim_run(r->raw_off);
+        room = rawanim_run(r->raw_slot, r->raw_off);
         if (n > room) {
             n = room;
         }
         if (n == 0) {
             return -1;
         }
-        addr = rawanim_phys(r->raw_off);
+        addr = rawanim_phys(r->raw_slot, r->raw_off);
         if (spi_flash_read(addr, (uint32_t *)r->buf, (n + 3u) & ~3u) != 0) {
             printf("[hla] raw read fail @%08x n=%u left=%u\r\n",
                    (unsigned)addr, (unsigned)((n + 3u) & ~3u), (unsigned)r->raw_left);
@@ -96,12 +97,14 @@ static int rd_fill(rdr_t *r)
 /* 打开一个动画：优先裸区（大动画都在那儿），没有再退回 SPIFFS */
 static int rdr_open(rdr_t *r, const char *name)
 {
-    uint32_t addr = 0;
     uint32_t len = 0;
+    int slot = 0;
 
     memset(r, 0, sizeof(*r));
     r->fd = -1;
-    if (rawanim_find(name, &addr, &len, NULL, NULL) == 0) {
+    r->raw_slot = 0;
+    if (rawanim_find(name, &slot, &len, NULL, NULL) == 0) {
+        r->raw_slot = slot;
         r->raw_off = 0;
         r->raw_left = len;
         return 0;

@@ -213,6 +213,7 @@ static int sink_display(const void *buf, uint32_t len)
 
 static int s_save_fd;
 static uint32_t s_raw_off;   /* 裸区：已写入的偏移，顺序累加 */
+static int s_raw_slot;       /* 裸区：正在写哪个槽 */
 
 static int sink_store(const void *buf, uint32_t len)
 {
@@ -221,7 +222,7 @@ static int sink_store(const void *buf, uint32_t len)
 
 static int sink_raw(const void *buf, uint32_t len)
 {
-    if (rawanim_write(s_raw_off, buf, len) != 0) {
+    if (rawanim_write(s_raw_slot, s_raw_off, buf, len) != 0) {
         return -1;
     }
     s_raw_off += len;
@@ -605,9 +606,13 @@ static void handle(const uint8_t *h)
             reply(cmd, ST_OK, 0);
             break;
         }
-        /* SPIFFS 里没有，再试裸区（同名就是删掉那个动画） */
-        reply(cmd, (rawanim_find(name, NULL, NULL, NULL, NULL) == 0 &&
-                    rawanim_clear() == 0) ? ST_OK : ST_ERR_FILE, 0);
+        /* SPIFFS 里没有，再试裸区（同名就是删掉那个动画，只删它所在的那个槽） */
+        {
+            int slot = 0;
+            int found = (rawanim_find(name, &slot, NULL, NULL, NULL) == 0);
+
+            reply(cmd, (found && rawanim_clear(slot) == 0) ? ST_OK : ST_ERR_FILE, 0);
+        }
         break;
 
     case CMD_FORMAT:
@@ -619,44 +624,53 @@ static void handle(const uint8_t *h)
         break;
 
     case CMD_ANIM_BEGIN:
-        if (s_anim_playing) {
-            reply(cmd, ST_ERR_BUSY, 0);
-            break;
-        }
-        if (!name[0]) {
-            reply(cmd, ST_ERR_NAME, 0);
-            break;
-        }
-        if (arg < 32u || arg > RAW_CAP) {
-            reply(cmd, ST_ERR_ARG, 0);
-            break;
-        }
-        /* 动画一律写裸区：读的时候没有索引查找，30KB 一帧几十毫秒就读完，
-         * 不再被 SPIFFS 的 250ms 拖出那道撕裂线。 */
-        if (rawanim_begin(name, arg) != 0) {
-            reply(cmd, ST_ERR_FS, 0);
-            break;
-        }
-        s_raw_off = 0;
-        reply(cmd, ST_OK, arg);
         {
-            int rc = rx_stream(arg, sink_raw);
+            /* 高 8 位是槽号（0/1），低 24 位是字节数。
+             * 以前 arg 就是长度，槽号恒为 0，老的上位机仍然能用。 */
+            int slot = (int)((arg >> 24) & 0xFFu);
+            uint32_t total = arg & 0xFFFFFFu;
+            uint32_t cap = rawanim_capacity(slot);
 
-            if (rc != 0) {
-                rawanim_clear();
-                printf("[link] anim write failed\r\n");
-            } else {
-                /* 帧数/帧率就在文件头的第 8~11 字节（HLA1 头 16 字节） */
-                uint8_t hdr[16];
-                uint16_t frames = 0;
-                uint8_t fps = 0;
+            if (s_anim_playing) {
+                reply(cmd, ST_ERR_BUSY, 0);
+                break;
+            }
+            if (!name[0]) {
+                reply(cmd, ST_ERR_NAME, 0);
+                break;
+            }
+            if (cap == 0 || total < 32u || total > cap) {
+                reply(cmd, ST_ERR_ARG, 0);
+                break;
+            }
+            /* 动画一律写裸区：读的时候没有索引查找，30KB 一帧几十毫秒就读完，
+             * 不再被 SPIFFS 的 250ms 拖出那道撕裂线。 */
+            if (rawanim_begin(slot, name, total) != 0) {
+                reply(cmd, ST_ERR_FS, 0);
+                break;
+            }
+            s_raw_slot = slot;
+            s_raw_off = 0;
+            reply(cmd, ST_OK, total);
+            {
+                int rc = rx_stream(total, sink_raw);
 
-                if (spi_flash_read(RAW_DATA, (uint32_t *)hdr, 16u) == 0 &&
-                    memcmp(hdr, "HLA1", 4) == 0) {
-                    frames = (uint16_t)(hdr[8] | ((uint16_t)hdr[9] << 8));
-                    fps = hdr[10];
+                if (rc != 0) {
+                    rawanim_clear(slot);
+                    printf("[link] anim write failed\r\n");
+                } else {
+                    /* 帧数/帧率就在文件头的第 8~11 字节（HLA1 头 16 字节） */
+                    uint8_t hdr[16];
+                    uint16_t frames = 0;
+                    uint8_t fps = 0;
+
+                    if (spi_flash_read(rawanim_phys(slot, 0), (uint32_t *)hdr, 16u) == 0 &&
+                        memcmp(hdr, "HLA1", 4) == 0) {
+                        frames = (uint16_t)(hdr[8] | ((uint16_t)hdr[9] << 8));
+                        fps = hdr[10];
+                    }
+                    rawanim_finish(slot, frames, fps);
                 }
-                rawanim_finish(frames, fps);
             }
         }
         break;
@@ -697,16 +711,26 @@ static void handle(const uint8_t *h)
     case CMD_ANIM_INFO:
         {
             hla_info_t info;
-            char txt[80];
+            char txt[128];
+            char nm[17];
+            const char *q = name;
             int n;
 
-            if (hla_read_info(name, &info) != 0) {
+            /* 名字留空 + arg 填槽号：查那个槽里现在是什么 */
+            if (!name[0] && arg < (uint32_t)RAW_SLOTS) {
+                if (rawanim_slot_info((int)arg, nm, NULL, NULL, NULL) != 0) {
+                    reply(cmd, ST_ERR_FILE, 0);
+                    break;
+                }
+                q = nm;
+            }
+            if (hla_read_info(q, &info) != 0) {
                 reply(cmd, ST_ERR_FILE, 0);
                 break;
             }
-            n = snprintf(txt, sizeof(txt), "frames=%u fps=%u bytes=%u mode=%u",
+            n = snprintf(txt, sizeof(txt), "frames=%u fps=%u bytes=%u mode=%u name=%s",
                          (unsigned)info.frames, (unsigned)info.fps,
-                         (unsigned)info.bytes, (unsigned)info.first_mode);
+                         (unsigned)info.bytes, (unsigned)info.first_mode, q);
             if (n < 0) {
                 n = 0;
             }

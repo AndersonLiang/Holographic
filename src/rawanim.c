@@ -1,9 +1,9 @@
 /**
- * rawanim.c — 裸动画区实现（两段，绕开 0x1FB000 那颗写不进去的扇区）
+ * rawanim.c — 裸动画区实现（两个槽，各一段连续扇区）
  *
- * 只做一件事：把一段连续数据按扇区写进固定区域，播放时整块直读。
- * 没有目录树、没有分配器——这块区域只放一个动画，写入即覆盖。
- * 逻辑上是一段连续数据，物理上分成两段，越过分界时地址跳一下。
+ * 每个槽只做一件事：把一段连续数据按扇区写进固定区域，播放时整块直读。
+ * 没有目录树、没有分配器——一个槽一个动画，写入即覆盖该槽。
+ * 两个槽互不干扰，所以板上能常驻两个动画，"工作中"和"打字中"可以秒切。
  */
 #include <stdio.h>
 #include <string.h>
@@ -27,51 +27,85 @@ typedef struct {
     uint32_t total; /* 保留 */
 } raw_meta_t; /* 32 字节 */
 
-static raw_meta_t s_meta __attribute__((aligned(4)));
+typedef struct {
+    uint32_t meta;
+    uint32_t data;
+    uint32_t cap;
+} slot_t;
+
+static const slot_t s_slots[RAW_SLOTS] = {
+    {RAW_ADDR_S0, RAW_DATA_S0, RAW_CAP_S0},
+    {RAW_ADDR_S1, RAW_DATA_S1, RAW_CAP_S1},
+};
+
+static raw_meta_t s_meta[RAW_SLOTS] __attribute__((aligned(4)));
 static uint8_t s_align[1088] __attribute__((aligned(4)));
-static uint32_t s_er1; /* 段1 已擦到的扇区号（不含） */
-static uint32_t s_er2; /* 段2 已擦到的扇区号（不含） */
-static uint32_t s_total;
+static uint32_t s_er[RAW_SLOTS]; /* 各槽已擦到的扇区号（不含） */
+static uint32_t s_total;         /* 当前正在写的那个动画的长度 */
+static int s_wslot;              /* 当前正在写的槽 */
 static char s_name[17];
 
-uint32_t rawanim_phys(uint32_t off)
+static int slot_ok(int slot)
 {
-    if (off < RAW_CAP1) {
-        return RAW_DATA + off;
-    }
-    return RAW_DATA2 + (off - RAW_CAP1);
+    return slot >= 0 && slot < RAW_SLOTS;
 }
 
-uint32_t rawanim_run(uint32_t off)
+uint32_t rawanim_meta_addr(int slot)
 {
-    if (off < RAW_CAP1) {
-        return RAW_CAP1 - off;
-    }
-    if (off >= RAW_CAP) {
+    return slot_ok(slot) ? s_slots[slot].meta : 0;
+}
+
+uint32_t rawanim_data_addr(int slot)
+{
+    return slot_ok(slot) ? s_slots[slot].data : 0;
+}
+
+uint32_t rawanim_capacity(int slot)
+{
+    return slot_ok(slot) ? s_slots[slot].cap : 0;
+}
+
+uint32_t rawanim_phys(int slot, uint32_t off)
+{
+    if (!slot_ok(slot) || off >= s_slots[slot].cap) {
         return 0;
     }
-    return RAW_CAP - off;
+    return s_slots[slot].data + off;
 }
 
-static int meta_read(void)
+uint32_t rawanim_run(int slot, uint32_t off)
 {
-    if (spi_flash_read(RAW_ADDR, (uint32_t *)&s_meta, sizeof(s_meta)) != 0) {
+    if (!slot_ok(slot) || off >= s_slots[slot].cap) {
+        return 0;
+    }
+    return s_slots[slot].cap - off;
+}
+
+static int meta_read(int slot)
+{
+    if (!slot_ok(slot)) {
         return -1;
     }
-    if (s_meta.magic != RAW_MAGIC) {
-        memset(&s_meta, 0, sizeof(s_meta));
+    if (spi_flash_read(s_slots[slot].meta, (uint32_t *)&s_meta[slot], sizeof(raw_meta_t)) != 0) {
+        return -1;
+    }
+    if (s_meta[slot].magic != RAW_MAGIC) {
+        memset(&s_meta[slot], 0, sizeof(raw_meta_t));
     }
     return 0;
 }
 
-static int meta_write(void)
+static int meta_write(int slot)
 {
-    if (spi_flash_erase_sector(RAW_ADDR / SEC) != 0) {
+    if (!slot_ok(slot)) {
+        return -1;
+    }
+    if (spi_flash_erase_sector(s_slots[slot].meta / SEC) != 0) {
         return -1;
     }
     vTaskDelay(1);
-    s_meta.magic = RAW_MAGIC;
-    if (spi_flash_write(RAW_ADDR, (uint32_t *)&s_meta, sizeof(s_meta)) != 0) {
+    s_meta[slot].magic = RAW_MAGIC;
+    if (spi_flash_write(s_slots[slot].meta, (uint32_t *)&s_meta[slot], sizeof(raw_meta_t)) != 0) {
         return -1;
     }
     return 0;
@@ -79,83 +113,83 @@ static int meta_write(void)
 
 int rawanim_init(void)
 {
-    s_er1 = RAW_DATA / SEC;
-    s_er2 = RAW_DATA2 / SEC;
+    int i;
+
+    for (i = 0; i < RAW_SLOTS; i++) {
+        s_er[i] = s_slots[i].data / SEC;
+        if (meta_read(i) != 0) {
+            return -1;
+        }
+        if (s_meta[i].used) {
+            printf("[raw] slot%d '%s' %u bytes, %u frames @ %u fps\r\n", i, s_meta[i].name,
+                   (unsigned)s_meta[i].len, (unsigned)s_meta[i].frames, (unsigned)s_meta[i].fps);
+        }
+    }
     s_total = 0;
+    s_wslot = 0;
     s_name[0] = 0;
-    if (meta_read() != 0) {
-        return -1;
-    }
-    if (s_meta.used) {
-        printf("[raw] anim '%s' %u bytes, %u frames @ %u fps\r\n",
-               s_meta.name, (unsigned)s_meta.len, (unsigned)s_meta.frames,
-               (unsigned)s_meta.fps);
-    }
     return 0;
 }
 
-int rawanim_begin(const char *name, uint32_t total)
+int rawanim_begin(int slot, const char *name, uint32_t total)
 {
-    if (total == 0 || total > RAW_CAP) {
+    if (!slot_ok(slot)) {
+        return -1;
+    }
+    if (total == 0 || total > s_slots[slot].cap) {
         return -1;
     }
     strncpy(s_name, name, 16);
     s_name[16] = 0;
     s_total = total;
-    s_er1 = RAW_DATA / SEC;
-    s_er2 = RAW_DATA2 / SEC;
-    /* 先把这个动画标记成"没写完"，中途断电也不会播到半截数据 */
-    meta_read();
-    s_meta.used = 0;
-    return meta_write();
+    s_wslot = slot;
+    s_er[slot] = s_slots[slot].data / SEC;
+    /* 先把这槽标记成"没写完"，中途断电也不会播到半截数据 */
+    meta_read(slot);
+    s_meta[slot].used = 0;
+    return meta_write(slot);
 }
 
-/* 擦到指定物理地址所在的扇区（含）。按地址落在哪一段选对应的游标。 */
-static int erase_upto(uint32_t addr)
+/* 把该槽擦到指定物理地址所在的扇区（含） */
+static int erase_upto(int slot, uint32_t addr)
 {
     uint32_t sec = addr / SEC;
-    uint32_t *cur;
-    uint32_t start, end;
+    uint32_t start = s_slots[slot].data / SEC;
+    uint32_t end = (s_slots[slot].data + s_slots[slot].cap) / SEC - 1u;
 
-    if (addr >= RAW_DATA2 && addr < RAW_DATA2 + RAW_CAP2) {
-        cur = &s_er2;
-        start = RAW_DATA2 / SEC;
-        end = (RAW_DATA2 + RAW_CAP2) / SEC - 1u;
-    } else {
-        cur = &s_er1;
-        start = RAW_DATA / SEC;
-        end = (RAW_DATA + RAW_CAP1) / SEC - 1u;
-    }
-    if (*cur < start) {
-        *cur = start;
+    if (s_er[slot] < start) {
+        s_er[slot] = start;
     }
     if (sec > end) {
         return -1;
     }
-    while (*cur <= sec) {
-        if (spi_flash_erase_sector(*cur) != 0) {
+    while (s_er[slot] <= sec) {
+        if (spi_flash_erase_sector(s_er[slot]) != 0) {
             return -1;
         }
-        (*cur)++;
+        (s_er[slot])++;
         /* 连续擦扇区很费时，定期让出 CPU，免得看门狗复位 */
-        if ((*cur & 7u) == 0) {
+        if ((s_er[slot] & 7u) == 0) {
             vTaskDelay(1);
         }
     }
     return 0;
 }
 
-int rawanim_write(uint32_t off, const void *buf, uint32_t len)
+int rawanim_write(int slot, uint32_t off, const void *buf, uint32_t len)
 {
     const uint8_t *p = (const uint8_t *)buf;
     uint32_t left = len;
 
-    if (off + len > s_total || off + len > RAW_CAP) {
+    if (!slot_ok(slot) || slot != s_wslot) {
+        return -1;
+    }
+    if (off + len > s_total || off + len > s_slots[slot].cap) {
         return -1;
     }
 
     while (left) {
-        uint32_t room = rawanim_run(off);
+        uint32_t room = rawanim_run(slot, off);
         uint32_t addr;
         uint32_t sec;
         uint32_t n;
@@ -163,7 +197,7 @@ int rawanim_write(uint32_t off, const void *buf, uint32_t len)
         if (room == 0) {
             return -1;
         }
-        addr = rawanim_phys(off);
+        addr = rawanim_phys(slot, off);
         sec = addr / SEC;
         n = (sec + 1u) * SEC - addr; /* 不跨扇区，擦除游标才好维护 */
         if (n > left) {
@@ -172,7 +206,7 @@ int rawanim_write(uint32_t off, const void *buf, uint32_t len)
         if (n > room) {
             n = room;
         }
-        if (erase_upto(addr) != 0) {
+        if (erase_upto(slot, addr) != 0) {
             return -1;
         }
         if ((addr & 3u) || (n & 3u)) {
@@ -205,51 +239,88 @@ int rawanim_write(uint32_t off, const void *buf, uint32_t len)
     return 0;
 }
 
-int rawanim_finish(uint16_t frames, uint8_t fps)
+int rawanim_finish(int slot, uint16_t frames, uint8_t fps)
 {
-    meta_read();
-    s_meta.len = s_total;
-    s_meta.frames = frames;
-    s_meta.fps = fps;
-    s_meta.used = 1;
-    s_meta.total = s_total;
-    memcpy(s_meta.name, s_name, 16);
-    if (meta_write() != 0) {
+    if (!slot_ok(slot)) {
         return -1;
     }
-    printf("[raw] saved '%s' %u bytes\r\n", s_meta.name, (unsigned)s_meta.len);
+    meta_read(slot);
+    s_meta[slot].len = s_total;
+    s_meta[slot].frames = frames;
+    s_meta[slot].fps = fps;
+    s_meta[slot].used = 1;
+    s_meta[slot].total = s_total;
+    memcpy(s_meta[slot].name, s_name, 16);
+    if (meta_write(slot) != 0) {
+        return -1;
+    }
+    printf("[raw] slot%d saved '%s' %u bytes\r\n", slot, s_meta[slot].name,
+           (unsigned)s_meta[slot].len);
     return 0;
 }
 
-int rawanim_find(const char *name, uint32_t *addr, uint32_t *len,
-                 uint16_t *frames, uint8_t *fps)
+int rawanim_slot_info(int slot, char *name, uint32_t *len, uint16_t *frames, uint8_t *fps)
 {
-    if (meta_read() != 0 || !s_meta.used || s_meta.len == 0 || s_meta.len > RAW_CAP) {
+    if (!slot_ok(slot)) {
         return -1;
     }
-    if (name && name[0] && strncmp(s_meta.name, name, 16) != 0) {
+    if (meta_read(slot) != 0 || !s_meta[slot].used || s_meta[slot].len == 0 ||
+        s_meta[slot].len > s_slots[slot].cap) {
         return -1;
     }
-    if (addr) {
-        *addr = RAW_DATA;
+    if (name) {
+        memcpy(name, s_meta[slot].name, 16);
+        name[16] = 0;
     }
     if (len) {
-        *len = s_meta.len;
+        *len = s_meta[slot].len;
     }
     if (frames) {
-        *frames = s_meta.frames;
+        *frames = s_meta[slot].frames;
     }
     if (fps) {
-        *fps = s_meta.fps;
+        *fps = s_meta[slot].fps;
     }
     return 0;
 }
 
-int rawanim_clear(void)
+int rawanim_find(const char *name, int *slot, uint32_t *len, uint16_t *frames, uint8_t *fps)
 {
-    meta_read();
-    s_meta.used = 0;
-    s_meta.len = 0;
-    s_meta.frames = 0;
-    return meta_write();
+    int i;
+
+    for (i = 0; i < RAW_SLOTS; i++) {
+        if (meta_read(i) != 0 || !s_meta[i].used || s_meta[i].len == 0 ||
+            s_meta[i].len > s_slots[i].cap) {
+            continue;
+        }
+        if (name && name[0] && strncmp(s_meta[i].name, name, 16) != 0) {
+            continue;
+        }
+        if (slot) {
+            *slot = i;
+        }
+        if (len) {
+            *len = s_meta[i].len;
+        }
+        if (frames) {
+            *frames = s_meta[i].frames;
+        }
+        if (fps) {
+            *fps = s_meta[i].fps;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int rawanim_clear(int slot)
+{
+    if (!slot_ok(slot)) {
+        return -1;
+    }
+    meta_read(slot);
+    s_meta[slot].used = 0;
+    s_meta[slot].len = 0;
+    s_meta[slot].frames = 0;
+    return meta_write(slot);
 }
